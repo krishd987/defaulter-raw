@@ -37,6 +37,7 @@ import {
   clampDate,
   computeMemberStats,
   formatDisplayDate,
+  formatISODate,
   MAX_DATE,
   MIN_DATE,
   MONTH_NAMES,
@@ -87,15 +88,23 @@ function sanitizeRecords(recs: AttendanceRecords): AttendanceRecords {
   for (const [dt, dayMap] of Object.entries(recs)) {
     const nextDay: Record<string, { status: AttendanceStatus; notes?: string }> = {};
     for (const [mid, entry] of Object.entries(dayMap || {})) {
-      if (!REMOVED_IDS.has(mid)) {
-        nextDay[mid] = entry;
-      }
+      if (REMOVED_IDS.has(mid)) continue;
+      const notes = entry?.notes?.trim() ?? '';
+      if (entry?.status === 'Absent' && !notes) continue;
+      nextDay[mid] = entry;
     }
     if (Object.keys(nextDay).length > 0) {
       cleaned[dt] = nextDay;
     }
   }
   return cleaned;
+}
+
+function sanitizeCutoffTime(val: unknown): string {
+  const s = String(val ?? '').trim();
+  if (/^\d{1,2}:\d{2}$/.test(s)) return s;
+  const match = s.match(/\b(\d{1,2}:\d{2})(?::\d{2})?\b/);
+  return match ? match[1] : '10:30';
 }
 
 export function App({ onLock }: { onLock?: () => void } = {}) {
@@ -106,7 +115,11 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
 
   const [activeTab, setActiveTab] = useState<TabKey>('attendance');
-  const [selectedDate, setSelectedDate] = useState<string>(SEED_DATE);
+  const [selectedDate, setSelectedDate] = useState<string>(() =>
+    clampDate(formatISODate(new Date()))
+  );
+  const todayISO = formatISODate(new Date());
+  const isFutureDate = selectedDate > todayISO;
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [deptFilter, setDeptFilter] = useState<string>('ALL');
@@ -144,7 +157,13 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
       isRemoteSyncRef.current = true;
       if (Array.isArray(data.members)) setMembers(sanitizeMembers(data.members));
       if (data.records) setRecords(sanitizeRecords(data.records));
-      if (data.settings) setSettings((prev) => ({ ...prev, ...data.settings }));
+      if (data.settings) {
+        const nextSettings = { ...data.settings };
+        if ('cutoffTimeLabel' in nextSettings) {
+          nextSettings.cutoffTimeLabel = sanitizeCutoffTime(nextSettings.cutoffTimeLabel);
+        }
+        setSettings((prev) => ({ ...prev, ...nextSettings }));
+      }
       setHasUnsavedChanges(false);
     } catch {
       // Fallback to initialData.json if backend API is unavailable
@@ -270,21 +289,10 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
   };
 
   const handleSaveChanges = async () => {
-    // Auto-set Absent for any unmarked members on the currently open date
-    const nextRecords: AttendanceRecords = { ...records };
-    const dayMap = { ...(nextRecords[selectedDate] || {}) };
-    let changed = false;
-    for (const m of members) {
-      if (!dayMap[m.id]) {
-        dayMap[m.id] = { status: 'Absent', notes: '' };
-        changed = true;
-      }
-    }
-    if (changed) {
-      nextRecords[selectedDate] = dayMap;
-      setRecords(nextRecords);
-    }
-    let syncedToExcel = false;
+    const nextRecords = sanitizeRecords(records);
+    let syncedToBackend = false;
+    let savedTarget: string | undefined;
+    let errorMessage: string | undefined;
     try {
       const res = await fetch('/api/save-excel', {
         method: 'POST',
@@ -296,9 +304,12 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
           clientId: clientIdRef.current,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        syncedToExcel = Boolean(data?.ok);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        syncedToBackend = true;
+        savedTarget = data.target;
+      } else if (data?.error) {
+        errorMessage = data.error;
       }
     } catch {
       // Backend unavailable
@@ -308,9 +319,11 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
     setJustSaved(true);
     window.setTimeout(() => setJustSaved(false), 2200);
     showToast(
-      syncedToExcel
-        ? 'Saved to backend (RAW_Collective_Attendance.xlsx)!'
-        : 'Backend unavailable — please run via npm run dev'
+      syncedToBackend
+        ? savedTarget === 'google-sheets'
+          ? 'Saved to Google Sheets!'
+          : 'Saved to backend (RAW_Collective_Attendance.xlsx)!'
+        : errorMessage || 'Backend unavailable — please restart npm run dev'
     );
   };
 
@@ -365,37 +378,72 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
   }, [members, records, selectedDate, searchQuery, categoryFilter, deptFilter, statusFilter]);
 
   const setMemberStatus = (memberId: string, status: AttendanceStatus) => {
+    if (isFutureDate) {
+      showToast('Cannot mark attendance for upcoming dates');
+      return;
+    }
     setRecords((prev) => {
       const dayMap = { ...(prev[selectedDate] || {}) };
-      // Auto-set Absent for any other unmarked member on this day
-      for (const m of members) {
-        if (m.id !== memberId && !dayMap[m.id]) {
-          dayMap[m.id] = { status: 'Absent', notes: '' };
-        }
+      const existing = dayMap[memberId];
+      const notes = existing?.notes?.trim() ?? '';
+      if (status === 'Absent' && !notes) {
+        delete dayMap[memberId];
+      } else {
+        dayMap[memberId] = { ...(existing || { notes: '' }), status };
       }
-      const existing = dayMap[memberId] || { status: 'Absent', notes: '' };
-      dayMap[memberId] = { ...existing, status };
+      if (Object.keys(dayMap).length === 0) {
+        const next = { ...prev };
+        delete next[selectedDate];
+        return next;
+      }
       return { ...prev, [selectedDate]: dayMap };
     });
     setHasUnsavedChanges(true);
   };
 
   const setMemberNotes = (memberId: string, notes: string) => {
+    if (isFutureDate) {
+      showToast('Cannot edit notes for upcoming dates');
+      return;
+    }
     setRecords((prev) => {
       const dayMap = { ...(prev[selectedDate] || {}) };
-      const existing = dayMap[memberId] || { status: 'Absent', notes: '' };
-      dayMap[memberId] = { ...existing, notes };
+      const existing = dayMap[memberId] || { status: 'Absent' as AttendanceStatus, notes: '' };
+      if (existing.status === 'Absent' && !notes.trim()) {
+        delete dayMap[memberId];
+      } else {
+        dayMap[memberId] = { ...existing, notes };
+      }
+      if (Object.keys(dayMap).length === 0) {
+        const next = { ...prev };
+        delete next[selectedDate];
+        return next;
+      }
       return { ...prev, [selectedDate]: dayMap };
     });
     setHasUnsavedChanges(true);
   };
 
   const bulkMarkDay = (status: AttendanceStatus) => {
+    if (isFutureDate) {
+      showToast('Cannot mark attendance for upcoming dates');
+      return;
+    }
     setRecords((prev) => {
       const dayMap = { ...(prev[selectedDate] || {}) };
       for (const m of filteredMembers) {
-        const existing = dayMap[m.id] || { status, notes: '' };
-        dayMap[m.id] = { ...existing, status };
+        const existing = dayMap[m.id];
+        const notes = existing?.notes?.trim() ?? '';
+        if (status === 'Absent' && !notes) {
+          delete dayMap[m.id];
+        } else {
+          dayMap[m.id] = { ...(existing || { notes: '' }), status };
+        }
+      }
+      if (Object.keys(dayMap).length === 0) {
+        const next = { ...prev };
+        delete next[selectedDate];
+        return next;
       }
       return { ...prev, [selectedDate]: dayMap };
     });
@@ -404,6 +452,10 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
   };
 
   const clearDay = () => {
+    if (isFutureDate) {
+      showToast('Cannot clear attendance for upcoming dates');
+      return;
+    }
     setRecords((prev) => {
       const next = { ...prev };
       delete next[selectedDate];
@@ -979,7 +1031,13 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                       <button
                         type="button"
                         className="btn"
-                        style={{ fontSize: '12px', color: 'var(--on-time)' }}
+                        disabled={isFutureDate}
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--on-time)',
+                          opacity: isFutureDate ? 0.45 : 1,
+                          cursor: isFutureDate ? 'not-allowed' : 'pointer',
+                        }}
                         onClick={() => bulkMarkDay('On Time')}
                       >
                         Mark All On Time
@@ -987,7 +1045,13 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                       <button
                         type="button"
                         className="btn"
-                        style={{ fontSize: '12px', color: 'var(--absent)' }}
+                        disabled={isFutureDate}
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--absent)',
+                          opacity: isFutureDate ? 0.45 : 1,
+                          cursor: isFutureDate ? 'not-allowed' : 'pointer',
+                        }}
                         onClick={() => bulkMarkDay('Absent')}
                       >
                         Mark All Absent
@@ -995,7 +1059,12 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                       <button
                         type="button"
                         className="btn"
-                        style={{ fontSize: '12px' }}
+                        disabled={isFutureDate}
+                        style={{
+                          fontSize: '12px',
+                          opacity: isFutureDate ? 0.45 : 1,
+                          cursor: isFutureDate ? 'not-allowed' : 'pointer',
+                        }}
                         onClick={clearDay}
                         title="Clear all marks for this date"
                       >
@@ -1004,6 +1073,21 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                       </button>
                     </div>
                   </div>
+
+                  {isFutureDate && (
+                    <div
+                      style={{
+                        padding: '8px 16px',
+                        background: 'var(--late-soft)',
+                        borderBottom: '1px solid var(--border)',
+                        color: 'var(--late)',
+                        fontSize: '12px',
+                        fontWeight: 500,
+                      }}
+                    >
+                      Upcoming date ({selectedDate}) — attendance cannot be added for future dates.
+                    </div>
+                  )}
 
                   {/* Filters Bar */}
                   <div
@@ -1142,30 +1226,36 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                               <td style={{ padding: rowPad }}>
                                 <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
                                   <motion.button
-                                    whileTap={{ scale: 0.92 }}
-                                    whileHover={{ scale: 1.03 }}
+                                    whileTap={isFutureDate ? undefined : { scale: 0.92 }}
+                                    whileHover={isFutureDate ? undefined : { scale: 1.03 }}
                                     type="button"
+                                    disabled={isFutureDate}
                                     className={`status-pill ${status === 'On Time' ? 'on-time' : 'inactive'}`}
+                                    style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                                     onClick={() => setMemberStatus(m.id, 'On Time')}
                                   >
                                     <CheckCircle2 size={12} />
                                     On Time
                                   </motion.button>
                                   <motion.button
-                                    whileTap={{ scale: 0.92 }}
-                                    whileHover={{ scale: 1.03 }}
+                                    whileTap={isFutureDate ? undefined : { scale: 0.92 }}
+                                    whileHover={isFutureDate ? undefined : { scale: 1.03 }}
                                     type="button"
+                                    disabled={isFutureDate}
                                     className={`status-pill ${status === 'Late' ? 'late' : 'inactive'}`}
+                                    style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                                     onClick={() => setMemberStatus(m.id, 'Late')}
                                   >
                                     <Clock size={12} />
                                     Late
                                   </motion.button>
                                   <motion.button
-                                    whileTap={{ scale: 0.92 }}
-                                    whileHover={{ scale: 1.03 }}
+                                    whileTap={isFutureDate ? undefined : { scale: 0.92 }}
+                                    whileHover={isFutureDate ? undefined : { scale: 1.03 }}
                                     type="button"
+                                    disabled={isFutureDate}
                                     className={`status-pill ${status === 'Absent' ? 'absent' : 'inactive'}`}
+                                    style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                                     onClick={() => setMemberStatus(m.id, 'Absent')}
                                   >
                                     <XCircle size={12} />
@@ -1178,10 +1268,17 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                                 <input
                                   type="text"
                                   className="input"
-                                  placeholder="Add note..."
+                                  disabled={isFutureDate}
+                                  placeholder={isFutureDate ? 'Locked (upcoming)' : 'Add note...'}
                                   value={entry?.notes || ''}
                                   onChange={(e) => setMemberNotes(m.id, e.target.value)}
-                                  style={{ width: '100%', padding: '5px 8px', fontSize: '12px' }}
+                                  style={{
+                                    width: '100%',
+                                    padding: '5px 8px',
+                                    fontSize: '12px',
+                                    opacity: isFutureDate ? 0.5 : 1,
+                                    cursor: isFutureDate ? 'not-allowed' : 'text',
+                                  }}
                                 />
                               </td>
                             </tr>
@@ -1255,27 +1352,33 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
 
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
                             <motion.button
-                              whileTap={{ scale: 0.94 }}
+                              whileTap={isFutureDate ? undefined : { scale: 0.94 }}
                               type="button"
+                              disabled={isFutureDate}
                               className={`status-pill ${status === 'On Time' ? 'on-time' : 'inactive'}`}
+                              style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                               onClick={() => setMemberStatus(m.id, 'On Time')}
                             >
                               <CheckCircle2 size={12} />
                               On Time
                             </motion.button>
                             <motion.button
-                              whileTap={{ scale: 0.94 }}
+                              whileTap={isFutureDate ? undefined : { scale: 0.94 }}
                               type="button"
+                              disabled={isFutureDate}
                               className={`status-pill ${status === 'Late' ? 'late' : 'inactive'}`}
+                              style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                               onClick={() => setMemberStatus(m.id, 'Late')}
                             >
                               <Clock size={12} />
                               Late
                             </motion.button>
                             <motion.button
-                              whileTap={{ scale: 0.94 }}
+                              whileTap={isFutureDate ? undefined : { scale: 0.94 }}
                               type="button"
+                              disabled={isFutureDate}
                               className={`status-pill ${status === 'Absent' ? 'absent' : 'inactive'}`}
+                              style={isFutureDate ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
                               onClick={() => setMemberStatus(m.id, 'Absent')}
                             >
                               <XCircle size={12} />
@@ -1286,10 +1389,17 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
                           <input
                             type="text"
                             className="input"
-                            placeholder="Add note..."
+                            disabled={isFutureDate}
+                            placeholder={isFutureDate ? 'Locked (upcoming)' : 'Add note...'}
                             value={entry?.notes || ''}
                             onChange={(e) => setMemberNotes(m.id, e.target.value)}
-                            style={{ width: '100%', padding: '6px 9px', fontSize: '12px' }}
+                            style={{
+                              width: '100%',
+                              padding: '6px 9px',
+                              fontSize: '12px',
+                              opacity: isFutureDate ? 0.5 : 1,
+                              cursor: isFutureDate ? 'not-allowed' : 'text',
+                            }}
                           />
                         </motion.div>
                       );
