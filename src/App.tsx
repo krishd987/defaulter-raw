@@ -100,6 +100,10 @@ function sanitizeRecords(recs: AttendanceRecords): AttendanceRecords {
   return cleaned;
 }
 
+const GOOGLE_SCRIPT_URL =
+  ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_SCRIPT_URL || '').trim() ||
+  'https://script.google.com/macros/s/AKfycbx7s_x90dS6kUFSTa3XBsK4MiervA3J3guFFsPYo6XclkWFRULCm0KrwRCTAQ98m35v/exec';
+
 function sanitizeCutoffTime(val: unknown): string {
   const s = String(val ?? '').trim();
   if (/^\d{1,2}:\d{2}$/.test(s)) return s;
@@ -150,9 +154,32 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
 
   const fetchFromBackend = useCallback(async () => {
     try {
-      const res = await fetch('/api/data', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
+      let data: {
+        members?: Member[];
+        records?: AttendanceRecords;
+        settings?: Partial<AppSettings>;
+      } | null = null;
+
+      try {
+        const res = await fetch('/api/data', { cache: 'no-store' });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          data = await res.json();
+        }
+      } catch {
+        // Local Vite backend unavailable (e.g., static deploy)
+      }
+
+      if (!data && GOOGLE_SCRIPT_URL) {
+        const gsRes = await fetch(GOOGLE_SCRIPT_URL, {
+          redirect: 'follow',
+          cache: 'no-store',
+        });
+        if (gsRes.ok) {
+          data = await gsRes.json();
+        }
+      }
+
       if (!data) return;
       isRemoteSyncRef.current = true;
       if (Array.isArray(data.members)) setMembers(sanitizeMembers(data.members));
@@ -166,7 +193,7 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
       }
       setHasUnsavedChanges(false);
     } catch {
-      // Fallback to initialData.json if backend API is unavailable
+      // Fallback to initialData.json if both backend API and Google Sheets are unavailable
     } finally {
       hasHydratedRef.current = true;
       window.setTimeout(() => {
@@ -174,6 +201,57 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
       }, 50);
     }
   }, []);
+
+  const savePayload = useCallback(
+    async (nextRecords: AttendanceRecords) => {
+      const body = JSON.stringify({
+        members,
+        records: nextRecords,
+        settings,
+        clientId: clientIdRef.current,
+      });
+
+      try {
+        const res = await fetch('/api/save-excel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.ok) {
+            return { ok: true as const, target: (data.target as string) || 'google-sheets' };
+          }
+          if (data?.error) {
+            return { ok: false as const, error: String(data.error) };
+          }
+        }
+      } catch {
+        // Local Vite backend unavailable (e.g., static deploy)
+      }
+
+      if (GOOGLE_SCRIPT_URL) {
+        const gsRes = await fetch(GOOGLE_SCRIPT_URL, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            members,
+            records: nextRecords,
+            settings,
+          }),
+        });
+        if (gsRes.ok) {
+          return { ok: true as const, target: 'google-sheets' };
+        }
+        return { ok: false as const, error: `Google Sheets save failed (${gsRes.status})` };
+      }
+
+      return { ok: false as const, error: 'Backend unavailable' };
+    },
+    [members, settings]
+  );
 
   // Clear any old browser localStorage cache, load from backend, and subscribe to live SSE updates
   useEffect(() => {
@@ -191,24 +269,31 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
 
     fetchFromBackend();
 
-    const es = new EventSource('/api/events');
-    es.addEventListener('update', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as { sourceClientId?: string };
-        if (parsed.sourceClientId && parsed.sourceClientId === clientIdRef.current) {
-          return;
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+    let es: EventSource | null = null;
+    if (isLocalHost) {
+      es = new EventSource('/api/events');
+      es.addEventListener('update', (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as { sourceClientId?: string };
+          if (parsed.sourceClientId && parsed.sourceClientId === clientIdRef.current) {
+            return;
+          }
+        } catch {
+          // ignore parse errors
         }
-      } catch {
-        // ignore parse errors
-      }
-      fetchFromBackend();
-    });
+        fetchFromBackend();
+      });
+    }
 
     const onFocus = () => fetchFromBackend();
     window.addEventListener('focus', onFocus);
 
     return () => {
-      es.close();
+      es?.close();
       window.removeEventListener('focus', onFocus);
     };
   }, [fetchFromBackend]);
@@ -218,17 +303,8 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
     if (!hasHydratedRef.current || isRemoteSyncRef.current) return;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch('/api/save-excel', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            members,
-            records,
-            settings,
-            clientId: clientIdRef.current,
-          }),
-        });
-        if (res.ok) {
+        const result = await savePayload(sanitizeRecords(records));
+        if (result.ok) {
           setHasUnsavedChanges(false);
         }
       } catch {
@@ -236,7 +312,7 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
       }
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [members, records, settings]);
+  }, [members, records, settings, savePayload]);
 
   // Apply active theme CSS variables
   const activeTheme = useMemo(() => getThemeById(settings.themeId), [settings.themeId]);
@@ -290,41 +366,22 @@ export function App({ onLock }: { onLock?: () => void } = {}) {
 
   const handleSaveChanges = async () => {
     const nextRecords = sanitizeRecords(records);
-    let syncedToBackend = false;
-    let savedTarget: string | undefined;
-    let errorMessage: string | undefined;
-    try {
-      const res = await fetch('/api/save-excel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          members,
-          records: nextRecords,
-          settings,
-          clientId: clientIdRef.current,
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.ok) {
-        syncedToBackend = true;
-        savedTarget = data.target;
-      } else if (data?.error) {
-        errorMessage = data.error;
-      }
-    } catch {
-      // Backend unavailable
-    }
-
     setHasUnsavedChanges(false);
     setJustSaved(true);
     window.setTimeout(() => setJustSaved(false), 2200);
-    showToast(
-      syncedToBackend
-        ? savedTarget === 'google-sheets'
-          ? 'Saved to Google Sheets!'
-          : 'Saved to backend (RAW_Collective_Attendance.xlsx)!'
-        : errorMessage || 'Backend unavailable — please restart npm run dev'
-    );
+
+    try {
+      const result = await savePayload(nextRecords);
+      showToast(
+        result.ok
+          ? result.target === 'google-sheets'
+            ? 'Saved to Google Sheets!'
+            : 'Saved to backend (RAW_Collective_Attendance.xlsx)!'
+          : result.error || 'Failed to save to Google Sheets'
+      );
+    } catch {
+      showToast('Failed to reach Google Sheets');
+    }
   };
 
   const daySummary = useMemo(
